@@ -1,0 +1,183 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+      - name: Tulis file mod
+        run: |
+          cat > settings.gradle <<'SELESAI'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'maceaura'
+          SELESAI
+          cat > build.gradle <<'SELESAI'
+          plugins { id 'net.fabricmc.fabric-loom-remap' version '1.14-SNAPSHOT' }
+          version = '1.0'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings 'net.fabricmc:yarn:1.21.11+build.3:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.18.2'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.3+1.21.11'
+          }
+          java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+          SELESAI
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'SELESAI'
+          {
+            "schemaVersion": 1,
+            "id": "maceaura",
+            "version": "1.0",
+            "name": "Mace Aura",
+            "environment": "*",
+            "entrypoints": { "main": ["com.example.maceaura.MaceAuraMod"] },
+            "depends": { "minecraft": "1.21.11", "fabric-api": "*" }
+          }
+          SELESAI
+          mkdir -p src/main/java/com/example/maceaura
+          cat > src/main/java/com/example/maceaura/MaceAuraMod.java <<'SELESAI'
+          package com.example.maceaura;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.minecraft.entity.EquipmentSlot;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.projectile.ProjectileUtil;
+          import net.minecraft.component.DataComponentTypes;
+          import net.minecraft.component.type.EquippableComponent;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.network.packet.s2c.play.UpdateSelectedSlotS2CPacket;
+          import net.minecraft.particle.ParticleTypes;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.EntityHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.Vec3d;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.UUID;
+
+          public class MaceAuraMod implements ModInitializer {
+              private static final double JARAK = 6.0;
+              private static final double JARAK_TERBANG = 8.0; // mulai kombo saat terbang
+              private static final double JARAK_SMASH = 5.0;
+              private static final float MIN_JATUH = 1.5f;
+              private static final int COOLDOWN = 20;
+
+              private static class Kombo { LivingEntity target; int tick; }
+              private final Map<UUID, Kombo> kombo = new HashMap<>();
+
+              @Override
+              public void onInitialize() {
+                  ServerTickEvents.END_SERVER_TICK.register(server -> {
+                      for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+                          if (!p.isAlive() || p.isSpectator()) { kombo.remove(p.getUuid()); continue; }
+                          Kombo k = kombo.get(p.getUuid());
+                          if (k != null) { lanjut(p, k); continue; }
+                          if (p.getItemCooldownManager().isCoolingDown(new ItemStack(Items.MACE))) continue;
+
+                          ItemStack tangan = p.getMainHandStack();
+                          if (p.isGliding()) {
+                              if (!tangan.isOf(Items.FIREWORK_ROCKET) && !tangan.isOf(Items.MACE)) continue;
+                              LivingEntity t = cari(p, JARAK_TERBANG);
+                              if (t != null && slotMace(p) >= 0 && slotChestplate(p) >= 0) {
+                                  Kombo baru = new Kombo();
+                                  baru.target = t;
+                                  kombo.put(p.getUuid(), baru);
+                                  pilih(p, slotChestplate(p)); // hotbar pindah ke chestplate
+                              }
+                          } else if (!p.isOnGround() && tangan.isOf(Items.MACE) && p.fallDistance >= MIN_JATUH) {
+                              LivingEntity t = cari(p, JARAK);
+                              if (t != null) sambar(p, t);
+                          }
+                      }
+                  });
+              }
+
+              private void lanjut(ServerPlayerEntity p, Kombo k) {
+                  k.tick++;
+                  if (k.tick == 1) {
+                      int c = slotChestplate(p);
+                      if (c < 0) { kombo.remove(p.getUuid()); return; }
+                      ItemStack elytra = p.getEquippedStack(EquipmentSlot.CHEST).copy();
+                      p.equipStack(EquipmentSlot.CHEST, p.getInventory().getStack(c).copy());
+                      p.getInventory().setStack(c, elytra);
+                  } else if (k.tick == 2) {
+                      int m = slotMace(p);
+                      if (m >= 0) pilih(p, m); // hotbar pindah ke mace
+                  } else {
+                      if (p.getMainHandStack().isOf(Items.MACE) && k.target.isAlive()
+                              && p.distanceTo(k.target) <= JARAK_SMASH) {
+                          sambar(p, k.target);
+                      }
+                      kombo.remove(p.getUuid());
+                  }
+              }
+
+              private int slotMace(ServerPlayerEntity p) {
+                  for (int i = 0; i < 9; i++) {
+                      if (p.getInventory().getStack(i).isOf(Items.MACE)) return i;
+                  }
+                  return -1;
+              }
+
+              private int slotChestplate(ServerPlayerEntity p) {
+                  for (int i = 0; i < 9; i++) {
+                      EquippableComponent eq = p.getInventory().getStack(i).get(DataComponentTypes.EQUIPPABLE);
+                      if (eq != null && eq.slot() == EquipmentSlot.CHEST
+                              && !p.getInventory().getStack(i).isOf(Items.ELYTRA)) return i;
+                  }
+                  return -1;
+              }
+
+              private void pilih(ServerPlayerEntity p, int slot) {
+                  p.getInventory().setSelectedSlot(slot);
+                  p.networkHandler.sendPacket(new UpdateSelectedSlotS2CPacket(slot));
+              }
+
+              private LivingEntity cari(ServerPlayerEntity p, double jarak) {
+                  Vec3d start = p.getCameraPosVec(1.0f);
+                  Vec3d arah = p.getRotationVec(1.0f);
+                  Vec3d end = start.add(arah.multiply(jarak));
+
+                  HitResult blok = p.raycast(jarak, 1.0f, false);
+                  if (blok.getType() != HitResult.Type.MISS) end = blok.getPos();
+
+                  EntityHitResult kena = ProjectileUtil.raycast(p, start, end,
+                          p.getBoundingBox().stretch(arah.multiply(jarak)).expand(1.0),
+                          e -> e instanceof LivingEntity && e.isAlive() && !e.isSpectator(),
+                          start.squaredDistanceTo(end));
+                  return kena == null ? null : (LivingEntity) kena.getEntity();
+              }
+
+              private void sambar(ServerPlayerEntity p, LivingEntity target) {
+                  float damage = Math.min(10.0f + (float) p.fallDistance * 2.0f, 60.0f);
+                  if (!target.damage(p.getEntityWorld(), p.getDamageSources().playerAttack(p), damage)) return;
+
+                  p.getEntityWorld().spawnParticles(ParticleTypes.SOUL_FIRE_FLAME,
+                          target.getX(), target.getBodyY(0.5), target.getZ(),
+                          40, 0.4, 0.6, 0.4, 0.05);
+                  p.swingHand(Hand.MAIN_HAND, true);
+                  p.getItemCooldownManager().set(new ItemStack(Items.MACE), COOLDOWN);
+                  p.onLanding(); // jatuhnya dianggap selesai, jadi tidak kena fall damage
+              }
+          }
+          SELESAI
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maceaura-jar
+          path: build/libs/*.jar
